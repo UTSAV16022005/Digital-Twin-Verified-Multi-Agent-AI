@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import textwrap
 from pathlib import Path
 
 import pandas as pd
@@ -24,7 +25,7 @@ from src.cmapss_data import (
     summarize_windows,
     transform_features,
 )
-from src.closed_loop import ClosedLoopOrchestrator
+from src.closed_loop import ClosedLoopOrchestrator, ClosedLoopResult
 from src.agent_coordinator import HealthAgentCoordinator
 from src.digital_twin import DataDrivenTransitionModel, DigitalTwin
 from src.diagnosis import HealthDiagnosisAgent
@@ -82,6 +83,107 @@ def show_telemetry_preview(
         f"\nOne model input window has shape "
         f"({window_size} time steps, {len(feature_columns)} features)."
     )
+
+
+def _print_section(title: str) -> None:
+    """Print a compact, consistent section heading for terminal output."""
+
+    print(f"\n{title}")
+    print("-" * len(title))
+
+
+def _humanize_violation(violation: str) -> str:
+    """Turn verifier codes into readable phrases without hiding the result."""
+
+    return violation.replace("_", " ")
+
+
+def show_closed_loop_result(
+    *,
+    subset: str,
+    monitor_backend: str,
+    result: ClosedLoopResult,
+    actual_rul_for_evaluation: float,
+    report_path: Path,
+    safety_config: SafetyConfig,
+    window_size: int,
+    feature_count: int,
+) -> None:
+    """Present the closed-loop handoffs and decisions in readable sections."""
+
+    print("\n" + "=" * 72)
+    print(f"{subset} | C-MAPSS CLOSED-LOOP PROTOTYPE")
+    print("=" * 72)
+
+    _print_section("1. Agent handoffs")
+    print(
+        f"{monitor_backend.upper()} Monitoring -> Diagnosis -> Prognostics "
+        "-> Digital Twin -> Recovery Planner -> Safety Verifier"
+    )
+    print(f"  Monitoring: anomaly score {result.anomaly_score:.3f}")
+    print(
+        f"  Diagnosis: {result.diagnosis_state} "
+        f"(confidence {result.diagnosis_confidence:.3f})"
+    )
+    print(
+        f"  Prognostics: predicted RUL {result.predicted_rul:.2f} cycles; "
+        f"uncertainty {result.rul_uncertainty:.2f} cycles"
+    )
+    print(
+        "  Digital Twin: estimated health index "
+        f"{result.health_index:.3f}; simulated from observed telemetry"
+    )
+    print(
+        "  Planning input: validation-calibrated one-sided 95% lower RUL bound "
+        f"{result.planning_rul_lower_95:.2f} cycles"
+    )
+
+    _print_section("2. Selected example")
+    print(f"  Subset / engine / cycle: {subset} / {result.unit_id} / {result.cycle}")
+    print(f"  Model input window: {window_size} time steps x {feature_count} features")
+
+    _print_section("3. Planner recommendation")
+    print(f"  Proposed action: {result.selected_action or 'none'}")
+    print(f"  Decision status: {result.decision_status}")
+    print(f"  Reason: {result.rationale}")
+    print(
+        "  Action effects come from assumed Twin simulation settings. This is a "
+        "prototype recommendation for human review, not proven action effectiveness."
+    )
+
+    _print_section("4. Safety verifier results (software checks only)")
+    print(
+        "  Configured limits: failure risk <= "
+        f"{safety_config.max_failure_risk:.2f}; model uncertainty <= "
+        f"{safety_config.max_model_uncertainty:.2f}; projected drift <= "
+        f"{safety_config.max_projected_drift:.2f}"
+    )
+    print(f"  {'Action':<25} {'Check':<12} Findings")
+    print(f"  {'-' * 25} {'-' * 12} {'-' * 38}")
+    for action, decision in result.safety_decisions.items():
+        status = "APPROVED" if decision.approved else "BLOCKED"
+        findings = (
+            "; ".join(_humanize_violation(item) for item in decision.violations)
+            if decision.violations
+            else "none"
+        )
+        wrapped = textwrap.wrap(findings, width=60) or [""]
+        print(f"  {action:<25} {status:<12} {wrapped[0]}")
+        for continuation in wrapped[1:]:
+            print(f"  {'':<25} {'':<12} {continuation}")
+    print(
+        "  APPROVED means the candidate passed this prototype's configured "
+        "software rules. It does not establish physical safety."
+    )
+
+    _print_section("5. Evaluation-only ground truth")
+    print(
+        f"  Actual RUL: {actual_rul_for_evaluation:.2f} cycles "
+        "(looked up after inference; not provided to the agents)"
+    )
+
+    _print_section("6. Saved trace")
+    print(f"  {report_path}")
 
 
 def main(monitor_backend: str = "pca", subset: str = "FD001") -> None:
@@ -192,34 +294,16 @@ def main(monitor_backend: str = "pca", subset: str = "FD001") -> None:
         json.dumps(report, indent=2), encoding="utf-8"
     )
 
-    print(f"{subset} closed-loop prototype")
-    print("=" * (len(subset) + len(" closed-loop prototype")))
-    print(
-        f"{monitor_backend.upper()} Monitoring -> Diagnosis -> Prognostics -> "
-        "Twin -> Planning -> Safety"
+    show_closed_loop_result(
+        subset=subset,
+        monitor_backend=monitor_backend,
+        result=result,
+        actual_rul_for_evaluation=actual_rul_for_evaluation,
+        report_path=report_path,
+        safety_config=verifier.config,
+        window_size=prognostics.config.window_size,
+        feature_count=len(features),
     )
-    print(f"unit={result.unit_id}, cycle={result.cycle}")
-    print(f"anomaly score: {result.anomaly_score:.6f}")
-    print(
-        f"diagnosis: {result.diagnosis_state} "
-        f"(confidence={result.diagnosis_confidence:.3f})"
-    )
-    print(
-        f"predicted RUL: {result.predicted_rul:.2f} "
-        f"(uncertainty={result.rul_uncertainty:.2f})"
-    )
-    print(
-        "planning one-sided lower 95% RUL bound: "
-        f"{result.planning_rul_lower_95:.2f}"
-    )
-    print(f"actual RUL used only for evaluation: {actual_rul_for_evaluation:.2f}")
-    print(f"selected action: {result.selected_action}")
-    print(f"decision status: {result.decision_status}")
-    print(result.rationale)
-    print("safety decisions:")
-    for action, decision in result.safety_decisions.items():
-        print(f"  {action}: approved={decision.approved}, violations={decision.violations}")
-    print(f"saved report: {report_path}")
 
 
 if __name__ == "__main__":

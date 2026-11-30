@@ -4,18 +4,24 @@ This project develops a reproducible research prototype for aerospace fault moni
 
 ## Current scope
 
-The first concrete system is a simulated turbofan engine using NASA's C-MAPSS data.
+The project retains its C-MAPSS Digital Twin prototype and adds a separate RUL
+comparison across C-MAPSS and NASA Turbofan Simulation-2. The existing
+random-forest window-summary prognostics model is retrained independently on
+each dataset. PHM North America 2024 is a separate branch for its supplied
+`faulty` and `trq_margin` targets. SECOM is excluded from active benchmark
+commands and main results because it is semiconductor pass/fail data; its raw
+files remain untouched.
 
-- FD001 is the first end-to-end baseline because it has one operating condition and one fault mode.
-- FD004 is the final benchmark because it has six operating conditions and two fault modes.
-- Recovery actions are not learned directly from C-MAPSS. The prototype uses an explicit action space and a transparent Digital Twin transition model for what-if simulation; action effects remain assumptions.
+- The RUL comparison covers all four C-MAPSS subsets (FD001–FD004) and the audited NASA `N-CMAPSS_DS02-006.h5` experiment.
+- PHM 2024 does not enter the RUL, sequence Digital Twin, or recovery-planning pipelines.
+- Recovery actions are not learned from these datasets. Action effects in the C-MAPSS prototype remain assumptions; the results do not establish physical safety.
 
 ## Architecture implementation
 
 1. **Data preprocessing**: validation, sensor selection, normalization, feature engineering, and time windows.
 2. **Monitoring agent**: healthy-state reconstruction and anomaly scoring.
 3. **Diagnosis agent**: degradation or fault-state classification with an interpretable baseline.
-4. **Prognostics agent**: Remaining Useful Life prediction with a sequence model.
+4. **Prognostics agent**: Remaining Useful Life prediction with window-summary and sequence models.
 5. **Recovery planning agent**: candidate action generation and ranking.
 6. **Digital Twin**: current-state estimation and next-state simulation under candidate actions.
 7. **Safety verifier**: deterministic constraints that reject unsafe actions.
@@ -526,41 +532,201 @@ and independent external validation remain future research work.
 
 ## Separate dataset evaluation
 
+Use the dataset router for the current experiments. Each adapter keeps its own
+fields and labels; there is no pooled score across RUL, classification, and
+regression tasks.
+
+| Dataset | Supported evaluation | Split basis | Twin / action planning |
+| --- | --- | --- | --- |
+| NASA C-MAPSS FD001–FD004 | RUL in cycles; existing project health-state experiments remain separate | Engine IDs | Existing prototype only; action effects are assumptions |
+| NASA Turbofan Simulation-2, DS02-006 | RUL in flight cycles | Official unit IDs | Not evaluated |
+| PHM North America 2024 | Separate `faulty` classification and `trq_margin` regression | Labeled rows grouped by identical seven-feature inputs | Not supported |
+
+The runner uses the existing `PrognosticsAgent` random-forest window-summary
+model for both RUL datasets. It uses a 30-cycle window, 150 trees, leaf size 2,
+`max_features=0.7`, and seed 42. Each dataset gets its own fitted model.
+Feature dimensions and meanings differ, so weights are not transferred. Feature
+scaling and constant-column removal are fitted on training units only. No final
+test units are used for tuning.
+
+### NASA Simulation-2 archive audit
+
+NASA describes this dataset as C-MAPSS-generated degradation under recorded
+commercial-aircraft flight conditions, not independent real-fleet failure
+data ([NASA PCoE repository](https://www.nasa.gov/intelligent-systems-division/discovery-and-systems-health/pcoe/pcoe-data-set-repository/); [direct Simulation-2 archive](https://phm-datasets.s3.amazonaws.com/NASA/17.+Turbofan+Engine+Degradation+Simulation+Data+Set+2.zip)).
+The downloaded archive is stored in the ignored directory
+`data/raw/nasa_turbofan_ds2/`. It contains ten separate HDF5 variants, a
+notebook, and a PDF. The audit found nine HDF5 files openable; the sibling
+`N-CMAPSS_DS08d-010.h5` is truncated by 32 bytes and is not used. The selected
+`N-CMAPSS_DS02-006.h5` is the DS02 variant documented by its bundled notebook
+and PDF. The variants are not combined.
+
+| HDF5 arrays | Fields | Meaning and units from the bundled documentation |
+| --- | --- | --- |
+| `A_dev`, `A_test` | `unit`, `cycle`, `Fc`, `hs` | Unit and flight-cycle IDs plus flight-condition and health-state metadata; excluded from model inputs |
+| `W_dev`, `W_test` | `alt`, `Mach`, `TRA`, `T2` | Altitude (ft), Mach (dimensionless), throttle resolver angle (%), ambient temperature (°R) |
+| `X_s_dev`, `X_s_test` | `T24`, `T30`, `T48`, `T50`, `P15`, `P2`, `P21`, `P24`, `Ps30`, `P40`, `P50`, `Nf`, `Nc`, `Wf` | Physical sensors: temperatures (°R), pressures (psia), shaft speeds (rpm), fuel flow (pps). The PDF does not separately state a unit for `P2`. |
+| `X_v_dev`, `X_v_test` | `T40`, `P30`, `P45`, `W21`, `W22`, `W25`, `W31`, `W32`, `W48`, `W50`, `SmFan`, `SmLPC`, `SmHPC`, `phi` | Virtual sensors: temperature (°R), pressure (psia), flows (pps or lbm/s as listed in the PDF), dimensionless stall margins, and `phi` (pps/psi) |
+| `T_dev`, `T_test` | `fan_eff_mod`, `fan_flow_mod`, `LPC_eff_mod`, `LPC_flow_mod`, `HPC_eff_mod`, `HPC_flow_mod`, `HPT_eff_mod`, `HPT_flow_mod`, `LPT_eff_mod`, `LPT_flow_mod` | Component degradation variables; not used as inputs |
+| `Y_dev`, `Y_test` | one unnamed column | RUL target in flight cycles; RUL is constant within each flight cycle and each run reaches zero |
+
+In `DS02-006`, development has 5,263,447 one-hertz samples from official
+units `[2, 5, 10, 16, 18, 20]`, covering 446 flight cycles. The official test
+split has 1,253,743 samples from units `[11, 14, 15]`, covering 202 cycles.
+The selected arrays have no missing or infinite values. The audit checks row
+alignment, IDs, run boundaries, cycle order, target consistency, and the local
+archive schema before modeling. For memory use, the adapter reads one unit in
+chunks and averages `W`, `X_s`, and `X_v` over each flight cycle. This makes the
+RUL time unit match the model's cycle rows, but it loses within-flight
+variation.
+
+### Run the evaluations
+
+The NASA archive can be downloaded and extracted with these repeatable steps:
+
+```powershell
+uv python install 3.14
+uv venv .venv --python 3.14
+uv pip install --python .venv\Scripts\python.exe -r requirements-nasa-turbofan-ds2.txt
+.\.venv\Scripts\python.exe -m scripts.download_nasa_turbofan_ds2
+.\.venv\Scripts\python.exe -m scripts.prepare_nasa_turbofan_ds2
+.\.venv\Scripts\python.exe -m scripts.audit_nasa_turbofan_ds2
+.\.venv\Scripts\python.exe -m scripts.evaluate_multidataset --dataset nasa_turbofan_ds2 --smoke
+.\.venv\Scripts\python.exe -m scripts.evaluate_multidataset --dataset nasa_turbofan_ds2
+```
+
+Run the other tasks with the same router:
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.evaluate_multidataset --dataset cmapss
+.\.venv\Scripts\python.exe -m scripts.evaluate_multidataset --dataset phm2024
+```
+
+The smoke run trains on the NASA development units with eight trees and does
+not load or score official test units. The full run uses the shared 150-tree
+configuration. Generated models and reports are written under
+`models/generated/multidataset/` and `reports/generated/multidataset/`, both
+Git-ignored. Existing C-MAPSS baseline code and reports are kept separate.
+
+### Shared RUL baseline results
+
+The table reports terminal RUL predictions on official test units. NASA
+Simulation-2 has only three test units, so its score is much less stable than
+C-MAPSS scores from 100–259 units and should be read as an initial comparison.
+These independently trained models share the same architecture and procedure;
+this is not a weight-transfer experiment.
+
+| Dataset | Official test units | Terminal RUL RMSE (cycles) | NASA score |
+| --- | ---: | ---: | ---: |
+| C-MAPSS FD001 | 100 | 28.088 | 6,816.084 |
+| C-MAPSS FD002 | 259 | 32.837 | 50,507.798 |
+| C-MAPSS FD003 | 100 | 38.331 | 2,082,907.761 |
+| C-MAPSS FD004 | 248 | 36.771 | 420,550.125 |
+| NASA Simulation-2 DS02-006 mean-only baseline | 3 | 12.634 | 8.235 |
+
+C-MAPSS uses 80/20, 208/52, 80/20, and 199/50 fit/validation units for FD001
+through FD004. Official test rows come from separate `test_FD00x.txt` files;
+their integer unit IDs are local to those files, so identity is the source file
+plus ID. The new evaluation-quality audit found that earlier terminal metrics
+omitted six FD002 and eleven FD004 engines with fewer than 30 observed cycles.
+They are now included by summarizing their available real readings using the
+same fixed-width summary features; no telemetry is fabricated. The table above
+reflects the corrected all-engine terminal metrics. These short histories
+contain fewer observations than the model's 30-cycle training window. DS02-006's
+ablation uses all six development units for its final fit after leave-one-unit-out selection; its
+three official test units remain too few for broad generalization claims.
+
+PHM 2024 remains a distinct task. It uses the supplied inputs
+`trq_measured`, `oat`, `mgt`, `pa`, `ias`, `np`, and `ng` for separate
+`faulty` classification and `trq_margin` regression. Its `id` is used for row
+alignment and report metadata only; it is not an engine ID. The experiment
+uses 445,597 labeled training rows, 148,542 validation rows, and 148,486 local
+held-out rows from the labeled training file. Exact duplicate feature groups
+stay together across partitions; the audit found 683,025 groups, 59,600
+duplicate rows, and no feature groups or conflicting labels crossing the
+partitions. This does not establish engine-disjoint validation. The current
+held-out faulty F1 is 0.9954 (prior-only baseline 0.5745); torque-margin RMSE
+is 1.0480 (training-mean baseline 14.0326). The official validation and test
+files are not loaded and have no fabricated labels. These metrics are not
+comparable to RUL scores.
+
+### Evaluation-quality audit and NASA cycle-summary ablation
+
+The audit confirms explicit telemetry-only C-MAPSS/NASA inputs, training-only
+feature scaling, unit-grouped validation, and PHM inputs limited to its seven
+measurements. NASA predictions use complete current-cycle data, so their time
+reference is the end of that flight cycle; no later cycle contributes features.
+The NASA ablation uses six-fold leave-one-development-unit-out validation and
+selects by mean per-unit RMSE. Mean-only validation RMSE was 8.096 cycles and
+the richer summary was 7.954, so the richer summary was selected. It adds
+within-cycle standard deviation, minimum, maximum, and slope to each of the 32
+existing measurement means. Final rich-summary test RMSE/NASA score were
+7.311/101.059 across cycle windows and 10.102/5.161 at terminal cycles. Test
+units 11, 14, and 15 had cycle-window RMSEs 4.630, 9.256, and 6.234
+respectively. Only the selected feature set was scored on the three official
+test units. This preserves more variation inside a completed flight, not more
+independent engines.
+
+Repeat the checks and evaluation with:
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest tests.test_cmapss_data tests.test_nasa_turbofan_ds2 tests.test_prognostics.NumpyLSTMRULTests -v
+.\.venv\Scripts\python.exe -m scripts.evaluate_nasa_cycle_summary_ablation --smoke
+.\.venv\Scripts\python.exe -m scripts.evaluate_multidataset --dataset cmapss --report-root reports/generated/evaluation_quality_20261115 --model-root models/generated/evaluation_quality_20261115
+.\.venv\Scripts\python.exe -m scripts.evaluate_multidataset --dataset phm2024 --report-root reports/generated/evaluation_quality_20261115 --model-root models/generated/evaluation_quality_20261115
+.\.venv\Scripts\python.exe -m scripts.evaluate_nasa_cycle_summary_ablation
+.\.venv\Scripts\python.exe -m scripts.audit_multidataset_evaluations
+```
+
+New reports, per-unit CSVs, and commands are in the ignored
+`reports/generated/evaluation_quality_20261115/` folder. Existing reports and
+model artifacts remain untouched.
+
+SECOM is excluded from the router and active benchmark commands because its
+semiconductor pass/fail measurements do not support these turbofan tasks. Its
+raw files and earlier generated outputs were left untouched. PHM 2024 does not
+provide action outcomes, and C-MAPSS and Simulation-2 do not evaluate recovery
+actions; no action-effectiveness or physical-safety claim follows from these
+results.
+
 ### Dataset-aware terminal agent demo
 
-Run the short handoff demo with the evaluated dataset artifacts:
+Run the complete terminal presentation for all three datasets:
+
+```powershell
+python -m scripts.demo_multidataset_agents --dataset all
+```
+
+The default output is a short summary of each example and headline evaluation
+metrics. It checks saved predictions against the reports, then shows the metric
+highlights and their key limits without printing raw feature tables. Detailed
+JSON traces remain under `reports/generated/multidataset_agent_demo/traces/`.
+The default evaluation files are in
+`reports/generated/evaluation_quality_20261115/`; pass `--evaluation-root PATH`
+if they are stored elsewhere.
+
+Use `--verbose` to print raw input previews, architecture stages, full agent
+handoffs, detailed example reports, and the complete evaluation tables. The
+verbose output also distinguishes the C-MAPSS planner advisory from an
+independent safety approval.
+
+To show only the three example results without the saved benchmark summary, use:
+
+```powershell
+python -m scripts.demo_multidataset_agents --dataset all --scope sample
+```
+
+Use `--scope sample` to show only the walkthrough, or `--scope full` to show
+only the complete saved evaluation summary. Scores for RUL, classification,
+and torque-margin tasks remain separate and are not combined into one score.
+
+To run only one dataset:
 
 ```powershell
 python -m scripts.demo_multidataset_agents --dataset cmapss
 python -m scripts.demo_multidataset_agents --dataset nasa_turbofan_ds2
 python -m scripts.demo_multidataset_agents --dataset phm2024
-python -m scripts.demo_multidataset_agents --dataset nasa_turbofan_ds2 --role recovery_planner
 ```
-
-By default, inputs are read from `data/raw`, evaluated models from
-`models/generated/evaluation_quality_20261115/`, NASA evaluation reports from
-`reports/generated/evaluation_quality_20261115/`, and the NASA audit sidecar
-from `data/processed/nasa_turbofan_ds2/audit.json`. Use `--data-root`,
-`--evaluation-model-root`, `--evaluation-report-root`, and `--nasa-audit-path`
-to read existing files at another location without copying them. For example:
-
-```powershell
-$Reference = "C:\path\to\reference-root"
-python -m scripts.demo_multidataset_agents --dataset cmapss --evaluation-model-root "$Reference\models\generated\evaluation_quality_20261115" --evaluation-report-root "$Reference\reports\generated\evaluation_quality_20261115"
-python -m scripts.demo_multidataset_agents --dataset nasa_turbofan_ds2 --data-root "$Reference\data\raw" --evaluation-report-root "$Reference\reports\generated\evaluation_quality_20261115" --nasa-audit-path "$Reference\data\processed\nasa_turbofan_ds2\audit.json"
-python -m scripts.demo_multidataset_agents --dataset phm2024 --evaluation-model-root "$Reference\models\generated\evaluation_quality_20261115"
-```
-
-The C-MAPSS demo needs the selected subset's evaluated RUL model and split
-report. PHM needs its evaluated faulty-classifier and torque-margin-regressor
-models. NASA needs its selected cycle-summary ablation report and a matching
-audit sidecar; if the demo's rich-summary model cache is absent, it fits that
-model from the six official development units only. The NASA data root must
-contain the audited `nasa_turbofan_ds2` directory. C-MAPSS Twin transition
-caches and NASA demo model caches are written under the ignored
-`models/generated/multidataset_agent_demo/` directory. JSON traces are written
-under the ignored `reports/generated/multidataset_agent_demo/traces/`
-directory. Base evaluated models and reports are read-only inputs.
 
 The example is stable by default (C-MAPSS FD001 validation unit at cycle 30,
 NASA official development unit 2 at cycle 30, or the lowest PHM labeled
@@ -569,6 +735,15 @@ training sample ID). Select another example with `--subset FD004 --unit-id 5
 12345` for PHM. A role can be requested explicitly; for example,
 `python -m scripts.demo_multidataset_agents --dataset phm2024 --role
 recovery_planner` returns `not_supported` with the reason.
+
+For stable examples during a combined sample run, use `--cmapss-unit-id`,
+`--cmapss-cycle`, `--nasa-unit-id`, `--nasa-cycle`, and `--phm-sample-id`.
+For example, this previews the full observed FD001 validation-engine history
+while keeping NASA at its default unit/cycle:
+
+```powershell
+python -m scripts.demo_multidataset_agents --dataset all --cmapss-cycle 156
+```
 
 | Dataset | Demo roles | Metadata and targets | Advisory route |
 |---|---|---|---|

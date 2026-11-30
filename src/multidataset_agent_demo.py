@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import textwrap
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,7 @@ ROLE_NOT_SUPPORTED_REASONS = {
         "sequence_agent": "The selected C-MAPSS artifact is a window-summary RUL model, not the separate sequence-agent role.",
         "monitoring": "No matching saved monitor artifact is part of this artifact-backed demo route.",
         "diagnosis": "No matching saved diagnosis artifact is part of this artifact-backed demo route.",
-        "safety_verifier": "The compact three-stage C-MAPSS demo does not run the separate safety-verification role.",
+        "safety_verifier": "The artifact-backed route reports Twin/planner prototype checks only; it does not run the independent verifier, and its RUL tree spread is uncalibrated.",
     },
     "nasa_turbofan_ds2": {
         "digital_twin": "The C-MAPSS Twin has not been validated on NASA Simulation-2 data.",
@@ -115,14 +116,9 @@ def phm_prediction_only_bundle(bundle: DatasetBundle, row_index: int) -> Dataset
 
 def _artifact_version(path: Path, source: str) -> dict[str, str]:
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    resolved_path = path.resolve()
-    try:
-        artifact_path = str(resolved_path.relative_to(ROOT))
-    except ValueError:
-        artifact_path = str(resolved_path)
     return {
         "source": source,
-        "artifact": artifact_path,
+        "artifact": str(path.relative_to(ROOT)),
         "sha256": digest,
     }
 
@@ -153,6 +149,114 @@ def _make_result(
     }
 
 
+def _feature_preview(feature_columns: list[str], row: pd.Series) -> dict[str, Any]:
+    """Show the model-facing first and last five feature values, never labels."""
+
+    def value_for(name: str) -> float | str:
+        value = row[name]
+        if isinstance(value, (np.integer, int)):
+            return int(value)
+        if isinstance(value, (np.floating, float)):
+            number = float(value)
+            return number if np.isfinite(number) else str(number)
+        return str(value)
+
+    return {
+        "feature_count": len(feature_columns),
+        "first_5": [
+            {"column": name, "value": value_for(name)}
+            for name in feature_columns[:5]
+        ],
+        "last_5": [
+            {"column": name, "value": value_for(name)}
+            for name in feature_columns[-5:]
+        ],
+        "targets_included": False,
+        "metadata_included": False,
+    }
+
+
+def _plain_scalar(value: Any) -> int | float | str:
+    if isinstance(value, (np.integer, int)):
+        return int(value)
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return number if np.isfinite(number) else str(number)
+    return str(value)
+
+
+def _row_records(frame: pd.DataFrame) -> list[dict[str, int | float | str]]:
+    return [
+        {str(name): _plain_scalar(value) for name, value in record.items()}
+        for record in frame.to_dict(orient="records")
+    ]
+
+
+def _build_input_preview(
+    raw_frame: pd.DataFrame,
+    normalized_frame: pd.DataFrame,
+    feature_columns: list[str],
+    metadata_columns: list[str],
+    *,
+    rows_available: int,
+    scope: str,
+    window_size: int | None,
+    selected_example: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Build raw and model-normalized first/last row tables without labels."""
+
+    if not set(feature_columns).issubset(raw_frame.columns):
+        raise KeyError("Raw preview is missing selected model features")
+    if not set(feature_columns).issubset(normalized_frame.columns):
+        raise KeyError("Normalized preview is missing selected model features")
+    if not set(metadata_columns).issubset(raw_frame.columns):
+        raise KeyError("Raw preview is missing requested metadata fields")
+    if not set(metadata_columns).issubset(normalized_frame.columns):
+        raise KeyError("Normalized preview is missing requested metadata fields")
+
+    if len(feature_columns) <= 24:
+        grouped_features = [
+            feature_columns[start : start + 6]
+            for start in range(0, len(feature_columns), 6)
+        ]
+    else:
+        grouped_features = [feature_columns[:5], feature_columns[-5:]]
+
+    def groups(frame: pd.DataFrame) -> list[dict[str, Any]]:
+        result: list[dict[str, Any]] = []
+        total = len(grouped_features)
+        for index, selected_features in enumerate(grouped_features, start=1):
+            columns = [*metadata_columns, *selected_features]
+            table = frame.loc[:, columns]
+            result.append(
+                {
+                    "group_index": index,
+                    "group_count": total,
+                    "feature_columns": selected_features,
+                    "first_rows": _row_records(table.head(5)),
+                    "last_rows": _row_records(table.tail(5)),
+                }
+            )
+        return result
+
+    return {
+        "scope": scope,
+        "rows_available": int(rows_available),
+        "rows_in_preview_frame": int(len(raw_frame)),
+        "feature_count": len(feature_columns),
+        "feature_columns": feature_columns,
+        "edge_column_preview_only": len(feature_columns) > 24,
+        "metadata_columns": metadata_columns,
+        "targets_included": False,
+        "metadata_is_not_a_model_feature": True,
+        "window_size": window_size,
+        "raw_groups": groups(raw_frame),
+        "normalized_groups": groups(normalized_frame),
+        "normalized_description": "Training-fitted, model-specific preprocessing; displayed for inspection and not reused as raw input.",
+        "selected_example": selected_example,
+    }
+
+
 def _not_supported_trace(dataset: str, task: str, role: str) -> dict[str, Any]:
     route = role_route(dataset, role)
     return {
@@ -160,6 +264,7 @@ def _not_supported_trace(dataset: str, task: str, role: str) -> dict[str, Any]:
         "dataset": dataset,
         "task": task,
         "metadata": {"status": "unavailable", "reason": "Role rejected before loading a dataset example."},
+        "input_preview": None,
         "roles_run": [],
         "roles_skipped": [route],
         "agent_results": [],
@@ -201,17 +306,13 @@ def nasa_prediction_only_frame(
     return result
 
 
-def _cmapss_paths(
-    subset: str,
-    evaluation_model_root: Path,
-    evaluation_report_root: Path,
-) -> tuple[Path, Path]:
+def _cmapss_paths(subset: str) -> tuple[Path, Path]:
     normalized = subset.upper()
     if normalized not in {"FD001", "FD002", "FD003", "FD004"}:
         raise ValueError("C-MAPSS subset must be FD001, FD002, FD003, or FD004")
     return (
-        evaluation_model_root / "cmapss" / normalized / f"{normalized.lower()}_prognostics_agent.joblib",
-        evaluation_report_root / "cmapss" / normalized / "results.json",
+        QUALITY_ROOT / "cmapss" / normalized / f"{normalized.lower()}_prognostics_agent.joblib",
+        EVALUATION_REPORTS / "cmapss" / normalized / "results.json",
     )
 
 
@@ -221,7 +322,6 @@ def _load_or_fit_cmapss_twin(
     data_root: Path,
     agent: PrognosticsAgent,
     train_units: list[int],
-    demo_model_root: Path,
 ) -> tuple[DataDrivenTransitionModel, Path, str]:
     """Load a cached prototype transition model or fit it on saved fit units.
 
@@ -229,7 +329,7 @@ def _load_or_fit_cmapss_twin(
     fit-unit trajectories. No validation or official test trajectory is used.
     """
 
-    model_path = demo_model_root / "cmapss" / subset / "digital_twin_transition.joblib"
+    model_path = DEMO_MODEL_ROOT / "cmapss" / subset / "digital_twin_transition.joblib"
     if model_path.exists():
         payload = joblib.load(model_path)
         if not isinstance(payload, dict) or not isinstance(
@@ -278,12 +378,8 @@ def _run_cmapss(
     unit_id: int | None,
     cycle: int,
     requested_role: str | None,
-    evaluation_model_root: Path,
-    evaluation_report_root: Path,
 ) -> dict[str, Any]:
-    model_path, report_path = _cmapss_paths(
-        subset, evaluation_model_root, evaluation_report_root
-    )
+    model_path, report_path = _cmapss_paths(subset)
     if not model_path.is_file() or not report_path.is_file():
         raise FileNotFoundError(
             f"Evaluated C-MAPSS artifact or report is missing for {subset}: {model_path}"
@@ -327,6 +423,9 @@ def _run_cmapss(
     prediction_row = predictions.iloc[-1]
     actual_cycle = int(prediction_row["end_cycle"])
     predicted_rul = float(prediction_row["predicted_rul"])
+    normalized_telemetry = transform_features(
+        telemetry, agent.feature_columns, agent.scaler
+    )
 
     roles_run = ["PrognosticsAgent"]
     roles_skipped: list[dict[str, Any]] = []
@@ -346,7 +445,6 @@ def _run_cmapss(
             data_root=data_root,
             agent=agent,
             train_units=train_units,
-            demo_model_root=DEMO_MODEL_ROOT,
         )
         twin = DigitalTwin(
             transition,
@@ -354,8 +452,7 @@ def _run_cmapss(
             rul_reference=agent.config.rul_reference,
             max_sensor_z=5.0,
         )
-        scaled_prefix = transform_features(telemetry, agent.feature_columns, agent.scaler)
-        twin_window = scaled_prefix.tail(agent.config.window_size)[
+        twin_window = normalized_telemetry.tail(agent.config.window_size)[
             agent.feature_columns
         ].to_numpy(dtype=np.float32)
         if len(twin_window) < 2:
@@ -369,6 +466,10 @@ def _run_cmapss(
         twin_state = {
             "cycle": actual_cycle,
             "predicted_health_index": float(state.health_index),
+            "health_index_basis": (
+                f"RUL-derived project proxy; 1.0 is healthiest, reference "
+                f"{agent.config.rul_reference:g} cycles"
+            ),
             "state_summary": "normalized current sensor values and slopes from the observed history",
             "model_version": _artifact_version(twin_path, twin_artifact_source),
         }
@@ -377,11 +478,31 @@ def _run_cmapss(
         if run_planner:
             planner = RecoveryPlanningAgent(risk_budget=0.25)
             plan = planner.plan(twin, state, horizon=5)
+            candidate_records = {
+                record["action"]: record
+                for record in [*plan.ranked_candidates, *plan.rejected_candidates]
+            }
+            approved_actions = {
+                record["action"] for record in plan.ranked_candidates
+            }
+            candidate_checks = [
+                {
+                    "action": action,
+                    "selected": action == plan.selected_action,
+                    "planner_eligible": action in approved_actions,
+                    "objective_score": float(candidate_records[action]["objective_score"]),
+                    "violations": list(candidate_records[action].get("violations", [])),
+                }
+                for action in twin.actions
+            ]
             plan_output = {
                 "selected_action": plan.selected_action,
                 "decision_status": plan.decision_status,
+                "rationale": plan.rationale,
                 "simulated_candidate_count": len(plan.ranked_candidates) + len(plan.rejected_candidates),
-                "planning_basis": "configured ranking of Twin-simulated candidates; software constraints are prototype checks, not physical safety validation",
+                "planning_basis": "configured ranking using Digital Twin constraints and risk budget; these are prototype checks, not physical safety validation",
+                "candidate_checks": candidate_checks,
+                "independent_safety_verifier_ran": False,
             }
             roles_run.append("RecoveryPlanningAgent")
             advisory = {
@@ -459,11 +580,12 @@ def _run_cmapss(
                 metadata=metadata,
                 prediction={
                     "predicted_health_index": float(twin_state["predicted_health_index"]),
+                    "health_index_basis": twin_state["health_index_basis"],
                     "state_summary": twin_state["state_summary"],
                 },
                 model_version=twin_model_version,
                 downstream_roles_allowed=["recovery_planner"] if run_planner else [],
-                explanation="The existing C-MAPSS prototype estimates a current normalized state from observed telemetry; its action-effect simulation is assumption-based.",
+                explanation="The health index is a project proxy derived from predicted RUL (1.0 is healthiest); the normalized sensor state comes from observed telemetry, and action-effect simulation is assumption-based.",
             )
         )
     if plan_output is not None:
@@ -496,6 +618,15 @@ def _run_cmapss(
         "dataset": "cmapss",
         "task": "remaining_useful_life_regression plus existing C-MAPSS prototype roles when requested",
         "metadata": metadata,
+        "input_preview": _build_input_preview(
+            telemetry.sort_values("cycle"),
+            normalized_telemetry.sort_values("cycle"),
+            agent.feature_columns,
+            ["unit_id", "cycle"],
+            rows_available=len(telemetry),
+            scope="selected C-MAPSS validation-engine history through the prediction cycle",
+            window_size=agent.config.window_size,
+        ),
         "roles_run": roles_run,
         "roles_skipped": roles_skipped,
         "agent_results": agent_results,
@@ -509,20 +640,14 @@ def _run_cmapss(
     }
 
 
-def _nasa_paths(
-    evaluation_report_root: Path,
-) -> tuple[Path, Path]:
+def _nasa_paths() -> tuple[Path, Path]:
     return (
         DEMO_MODEL_ROOT / "nasa_turbofan_ds2" / "rich_summary_prognostics_agent.joblib",
-        evaluation_report_root / "nasa_ablation" / "results.json",
+        EVALUATION_REPORTS / "nasa_ablation" / "results.json",
     )
 
 
-def _ensure_nasa_rich_artifact(
-    data_root: Path,
-    evaluation_report_root: Path,
-    audit_path: Path | None,
-) -> tuple[PrognosticsAgent, Path, str, dict[str, Any]]:
+def _ensure_nasa_rich_artifact(data_root: Path) -> tuple[PrognosticsAgent, Path, str, dict[str, Any]]:
     """Load the selected rich model or reproduce its missing training artifact.
 
     The saved ablation report selected the rich representation on six official
@@ -531,7 +656,7 @@ def _ensure_nasa_rich_artifact(
     never opened by this function.
     """
 
-    model_path, report_path = _nasa_paths(evaluation_report_root)
+    model_path, report_path = _nasa_paths()
     if not report_path.is_file():
         raise FileNotFoundError(f"NASA ablation report is missing: {report_path}")
     report = json.loads(report_path.read_text(encoding="utf-8"))
@@ -550,7 +675,7 @@ def _ensure_nasa_rich_artifact(
         return agent, model_path, "recreated selected rich-summary evaluation model", report
 
     data_dir = data_root / "nasa_turbofan_ds2"
-    _read_audit(data_dir, audit_path)
+    _read_audit(data_dir)
     development, _ = load_rich_cycle_summaries(
         data_dir, "dev", unit_ids=official_dev_ids
     )
@@ -582,16 +707,12 @@ def _run_nasa(
     unit_id: int | None,
     cycle: int,
     requested_role: str | None,
-    evaluation_report_root: Path,
-    nasa_audit_path: Path | None,
 ) -> dict[str, Any]:
     if requested_role is not None and role_route("nasa_turbofan_ds2", requested_role)["status"] != "supported":
         return _not_supported_trace(
             "nasa_turbofan_ds2", "remaining_useful_life_regression", requested_role
         )
-    agent, model_path, artifact_source, report = _ensure_nasa_rich_artifact(
-        data_root, evaluation_report_root, nasa_audit_path
-    )
+    agent, model_path, artifact_source, report = _ensure_nasa_rich_artifact(data_root)
     official_dev_ids = [int(value) for value in report["official_development_unit_ids"]]
     selected_unit = int(unit_id) if unit_id is not None else min(official_dev_ids)
     if selected_unit not in set(official_dev_ids):
@@ -620,6 +741,10 @@ def _run_nasa(
         raise RuntimeError("NASA prognostics could not make a prediction")
     output = prediction.iloc[-1]
     uncertainty = float(output["rul_uncertainty"])
+    preview_frame = model_frame.drop(columns=["rul"])
+    normalized_preview = transform_features(
+        preview_frame, agent.feature_columns, agent.scaler
+    )
     metadata = {
         "unit_id": selected_unit,
         "cycle": int(output["end_cycle"]),
@@ -655,6 +780,15 @@ def _run_nasa(
         "dataset": "nasa_turbofan_ds2",
         "task": "remaining_useful_life_regression",
         "metadata": metadata,
+        "input_preview": _build_input_preview(
+            preview_frame.sort_values("cycle"),
+            normalized_preview.sort_values("cycle"),
+            agent.feature_columns,
+            ["unit_id", "cycle"],
+            rows_available=len(preview_frame),
+            scope="official NASA development-unit rich cycle summaries through the prediction cycle",
+            window_size=agent.config.window_size,
+        ),
         "roles_run": ["PrognosticsAgent"],
         "roles_skipped": roles_skipped,
         "agent_results": [model_result],
@@ -685,15 +819,14 @@ def _run_phm(
     data_root: Path,
     sample_id: str | None,
     requested_role: str | None,
-    evaluation_model_root: Path,
 ) -> dict[str, Any]:
     if requested_role is not None and role_route("phm2024", requested_role)["status"] != "supported":
         return _not_supported_trace(
             "phm2024", "faulty classification and torque-margin regression", requested_role
         )
     source_root = data_root / "phm2024" / "extracted"
-    classifier_path = evaluation_model_root / "phm2024" / "faulty_classifier.joblib"
-    regressor_path = evaluation_model_root / "phm2024" / "torque_margin_regressor.joblib"
+    classifier_path = QUALITY_ROOT / "phm2024" / "faulty_classifier.joblib"
+    regressor_path = QUALITY_ROOT / "phm2024" / "torque_margin_regressor.joblib"
     if not classifier_path.is_file() or not regressor_path.is_file():
         raise FileNotFoundError("Evaluated PHM classifier or regressor artifact is missing")
 
@@ -721,6 +854,44 @@ def _run_phm(
         raise AssertionError("PHM classifier received metadata or target columns")
     if "id" in regression_input.X or PROTECTED_COLUMNS.intersection(regression_input.X.columns):
         raise AssertionError("PHM regressor received metadata or target columns")
+
+    preview_indices = sorted(
+        set(range(min(5, len(classification.X))))
+        | set(range(max(0, len(classification.X) - 5), len(classification.X)))
+    )
+    preview_features = classification.X.iloc[preview_indices].reset_index(drop=True)
+    preview_metadata = classification.metadata.iloc[preview_indices].reset_index(drop=True)
+    raw_dataset_preview = preview_features.copy()
+    raw_dataset_preview.insert(0, "id", preview_metadata["id"].to_numpy())
+    normalized_dataset_preview = classifier.preprocessor.transform(preview_features)
+    normalized_dataset_preview.insert(0, "id", preview_metadata["id"].to_numpy())
+
+    selected_normalized = classifier.preprocessor.transform(classification_input.X)
+    selected_example = {
+        "id": str(selected_id),
+        "raw_row": _row_records(
+            pd.concat(
+                [classification_input.metadata.reset_index(drop=True), classification_input.X],
+                axis=1,
+            )
+        )[0],
+        "normalized_row": _row_records(
+            pd.concat(
+                [classification_input.metadata.reset_index(drop=True), selected_normalized],
+                axis=1,
+            )
+        )[0],
+    }
+    input_preview = _build_input_preview(
+        raw_dataset_preview,
+        normalized_dataset_preview,
+        list(classification_input.X.columns),
+        ["id"],
+        rows_available=len(classification.X),
+        scope="PHM labeled training split head/tail preview; only the selected sample row is passed to the agents",
+        window_size=None,
+        selected_example=selected_example,
+    )
 
     run_classifier = requested_role in {None, "faulty_classifier"}
     run_regressor = requested_role in {None, "torque_margin_regressor"}
@@ -792,6 +963,7 @@ def _run_phm(
         "dataset": "phm2024",
         "task": "faulty classification and torque-margin regression",
         "metadata": {"id": str(selected_id), "id_semantics": "sample metadata; not an asset/engine ID", "source_split": "labeled training file"},
+        "input_preview": input_preview,
         "roles_run": roles_run,
         "roles_skipped": roles_skipped,
         "agent_results": results,
@@ -815,18 +987,12 @@ def run_demo(
     cycle: int = 30,
     sample_id: str | None = None,
     requested_role: str | None = None,
-    evaluation_model_root: Path = QUALITY_ROOT,
-    evaluation_report_root: Path = EVALUATION_REPORTS,
-    nasa_audit_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run the native evaluated route for one selected sample."""
 
     if dataset not in SUPPORTED_ROLES:
         raise ValueError(f"dataset must be one of {sorted(SUPPORTED_ROLES)}")
     data_root = Path(data_root)
-    evaluation_model_root = Path(evaluation_model_root)
-    evaluation_report_root = Path(evaluation_report_root)
-    nasa_audit_path = Path(nasa_audit_path) if nasa_audit_path is not None else None
     if requested_role is not None and requested_role not in {
         "prognostics", "digital_twin", "recovery_planner", "faulty_classifier",
         "torque_margin_regressor", "sequence_agent", "monitoring", "diagnosis", "safety_verifier",
@@ -836,56 +1002,414 @@ def run_demo(
         return _run_cmapss(
             subset=subset.upper(), data_root=data_root, unit_id=unit_id,
             cycle=cycle, requested_role=requested_role,
-            evaluation_model_root=evaluation_model_root,
-            evaluation_report_root=evaluation_report_root,
         )
     if dataset == "nasa_turbofan_ds2":
         return _run_nasa(
             data_root=data_root, unit_id=unit_id, cycle=cycle,
             requested_role=requested_role,
-            evaluation_report_root=evaluation_report_root,
-            nasa_audit_path=nasa_audit_path,
         )
     return _run_phm(
         data_root=data_root, sample_id=sample_id,
         requested_role=requested_role,
-        evaluation_model_root=evaluation_model_root,
+    )
+
+
+def print_input_preview(trace: dict[str, Any]) -> None:
+    """Print raw and normalized first/last rows before agent results."""
+
+    preview = trace.get("input_preview")
+    print("\nDATA PREVIEW BEFORE AGENT COORDINATION")
+    print("======================================")
+    print(f"Dataset: {trace['dataset']}")
+    print(f"Sample metadata: {json.dumps(trace['metadata'], sort_keys=True)}")
+    if preview is None:
+        print("Model input columns: unavailable for unsupported role")
+        return
+    print(
+        f"Rows available: {preview['rows_available']} | "
+        f"selected model features: {preview['feature_count']} | "
+        f"required sequence window: {preview['window_size'] or 'not applicable'}"
+    )
+    print("Target labels passed to agents: no")
+    print(f"Preview scope: {preview['scope']}")
+    if preview["edge_column_preview_only"]:
+        print(
+            "Selected model features shown: first five and last five of "
+            f"{preview['feature_count']} total"
+        )
+    else:
+        print("All selected model features: " + ", ".join(preview["feature_columns"]))
+    if preview["rows_in_preview_frame"] < 10:
+        print("First/last row previews overlap when fewer than 10 rows are available.")
+
+    def print_rows(title: str, rows: list[dict[str, Any]]) -> None:
+        print(title)
+        if rows:
+            print(
+                pd.DataFrame(rows).to_string(
+                    index=False,
+                    float_format=lambda value: f"{value:.3f}",
+                )
+            )
+        else:
+            print("(no rows)")
+
+    for heading, key in (
+        ("RAW INPUT (before scaling)", "raw_groups"),
+        ("NORMALIZED FEATURE PREVIEW", "normalized_groups"),
+    ):
+        print(f"\n{heading}")
+        print(preview["normalized_description"] if key == "normalized_groups" else "Raw values from the selected source split.")
+        for group in preview[key]:
+            columns = ", ".join(group["feature_columns"])
+            label = (
+                f"Feature group {group['group_index']}/{group['group_count']}: "
+                f"{columns}"
+            )
+            print(f"\n{label}")
+            print_rows("First 5 rows", group["first_rows"])
+            print_rows("Last 5 rows", group["last_rows"])
+
+    selected = preview.get("selected_example")
+    if selected:
+        print(
+            "\nSELECTED PHM SAMPLE SENT TO THE AGENTS "
+            f"(id={selected['id']} is metadata)"
+        )
+        print_rows("Raw sample", [selected["raw_row"]])
+        print_rows("Normalized sample", [selected["normalized_row"]])
+
+
+def _print_result_table(
+    headers: tuple[str, ...],
+    rows: list[tuple[str, ...]],
+    widths: tuple[int, ...],
+) -> None:
+    """Print a wrapped plain-text table sized for a normal terminal."""
+
+    def render(cells: list[str]) -> str:
+        return " | ".join(
+            f" {cell.ljust(width)} " for cell, width in zip(cells, widths)
+        )
+
+    print(render(list(headers)))
+    print("-+-".join("-" * (width + 2) for width in widths))
+    for row in rows:
+        wrapped = [
+            textwrap.wrap(
+                str(value), width=width, break_long_words=False, break_on_hyphens=False
+            )
+            or [""]
+            for value, width in zip(row, widths)
+        ]
+        for line_index in range(max(len(cell_lines) for cell_lines in wrapped)):
+            line = [
+                cell_lines[line_index] if line_index < len(cell_lines) else ""
+                for cell_lines in wrapped
+            ]
+            print(render(line))
+
+
+def _prediction_summary(dataset: str, prediction: dict[str, Any]) -> str:
+    """Translate one structured prediction into a short terminal summary."""
+
+    role = prediction["role"]
+    if role == "PrognosticsAgent":
+        rul = float(prediction["predicted_rul_cycles"])
+        spread = float(prediction["tree_spread_cycles"])
+        calibration = (
+            "calibrated" if prediction.get("uncertainty_calibrated") else "uncalibrated"
+        )
+        return f"RUL {rul:.2f} cycles; tree spread {spread:.2f} ({calibration})"
+    if role == "DigitalTwin":
+        return (
+            f"RUL-derived health proxy {float(prediction['predicted_health_index']):.3f} "
+            f"(1=healthiest); "
+            f"state at cycle {prediction['cycle']}"
+        )
+    if role == "FaultyClassificationAgent":
+        return (
+            f"faulty={prediction['faulty_prediction']}; "
+            f"probability={float(prediction['faulty_probability']):.4f}; "
+            f"threshold={float(prediction['decision_threshold']):.4f}"
+        )
+    if role == "TorqueMarginRegressionAgent":
+        return f"predicted torque margin {float(prediction['predicted_trq_margin']):.3f}"
+    return json.dumps(prediction, sort_keys=True)
+
+
+def _metadata_rows(dataset: str, metadata: dict[str, Any]) -> list[tuple[str, str]]:
+    if metadata.get("status") == "unavailable":
+        return [
+            ("Example", "not selected"),
+            ("Reason", str(metadata.get("reason", "metadata unavailable"))),
+        ]
+    if dataset == "cmapss":
+        return [
+            ("Subset", str(metadata["subset"])),
+            ("Engine", f"{metadata['unit_id']} (official source ID)"),
+            ("Cycle", str(metadata["cycle"])),
+            ("Observed history", f"{metadata['history_cycles_observed']} cycles"),
+            ("Split", str(metadata["source_split"])),
+        ]
+    if dataset == "nasa_turbofan_ds2":
+        return [
+            ("Unit", f"{metadata['unit_id']} (official NASA ID)"),
+            ("Flight cycle", str(metadata["cycle"])),
+            ("Cycle ID source", str(metadata["cycle_source"])),
+            ("Split", str(metadata["source_split"])),
+        ]
+    return [
+        ("Sample ID", str(metadata["id"])),
+        ("ID meaning", str(metadata.get("id_semantics", "sample metadata; not an engine ID"))),
+    ]
+
+
+def _print_wrapped_note(label: str, value: str, width: int = 102) -> None:
+    """Print a labeled paragraph with aligned continuation lines."""
+
+    print(
+        textwrap.fill(
+            f"{label}: {value}",
+            width=width,
+            subsequent_indent="    ",
+            break_long_words=False,
+            break_on_hyphens=False,
+        )
     )
 
 
 def print_demo(trace: dict[str, Any], trace_path: Path | None = None) -> None:
-    """Print the handoffs in a stable order suitable for a live walkthrough."""
+    """Print one dataset result as a compact, consistently structured report."""
 
-    task = trace["task"]
-    if trace["roles_skipped"] and trace["roles_skipped"][0]["status"] == "not_supported" and not trace["agent_results"]:
-        task = f"{task} (requested role is unsupported)"
-    print(f"Dataset/task: {trace['dataset']} / {task}")
-    print(f"Metadata: {json.dumps(trace['metadata'], sort_keys=True)}")
-    ran = ", ".join(trace["roles_run"]) if trace["roles_run"] else "none"
-    print(f"Agent handoff: ran {ran}")
+    dataset = str(trace["dataset"])
+    title = {
+        "cmapss": "C-MAPSS",
+        "nasa_turbofan_ds2": "NASA Turbofan Simulation-2",
+        "phm2024": "PHM 2024",
+    }.get(dataset, dataset)
+    task = {
+        "cmapss": "Remaining useful life regression with optional C-MAPSS prototype roles",
+        "nasa_turbofan_ds2": "Remaining useful life regression",
+        "phm2024": "Fault classification and torque-margin regression",
+    }.get(dataset, trace["task"])
+    if trace["roles_skipped"] and not trace["agent_results"]:
+        task += " (requested role is unsupported)"
+
+    print("\n" + "=" * 76)
+    print(f"{title} | RESULT")
+    print("=" * 76)
+    _print_wrapped_note("Task", task)
+
+    print("\nEXAMPLE METADATA")
+    _print_result_table(
+        ("Field", "Value"), _metadata_rows(dataset, trace["metadata"]), (23, 72)
+    )
+
+    print("\nAGENT HANDOFFS")
+    ran = " -> ".join(trace["roles_run"]) if trace["roles_run"] else "none"
+    _print_wrapped_note("Ran", ran)
     if trace["roles_skipped"]:
-        skipped = "; ".join(
-            f"{item['role']}={item['status']} ({item['reason']})"
+        print("Not run / unsupported:")
+        skipped_rows = [
+            (item["role"], item["status"], item["reason"])
             for item in trace["roles_skipped"]
+        ]
+        _print_result_table(
+            ("Role", "Status", "Reason"), skipped_rows, (27, 16, 53)
         )
-        print(f"Agent handoff: skipped {skipped}")
-    print("Predictions:")
-    if not trace["predictions"]:
-        print("  none")
-    for prediction in trace["predictions"]:
-        print(f"  {prediction['role']}: {json.dumps(prediction, sort_keys=True)}")
-    for result in trace["agent_results"]:
-        version = result["model_version"]
-        version_text = version["source"]
-        if "sha256" in version:
-            version_text += f" (sha256 {version['sha256'][:12]})"
-        if "configuration" in version:
-            version_text += f" [{version['configuration']}]"
-        print(f"  model: {result['task']} from {version_text}")
-        print(f"  note: {result['explanation']}")
-    print("Advisory:")
-    print(f"  {json.dumps(trace['action_advisory'], sort_keys=True)}")
-    print("Ground truth (read after prediction):")
-    print(f"  {json.dumps(trace['ground_truth'], sort_keys=True)}")
+    else:
+        print("Not run / unsupported: none")
+
+    print("\nPREDICTIONS")
+    model_predictions = [
+        item for item in trace["predictions"]
+        if item["role"] != "RecoveryPlanningAgent"
+    ]
+    if model_predictions:
+        _print_result_table(
+            ("Agent", "Result"),
+            [
+                (item["role"], _prediction_summary(dataset, item))
+                for item in model_predictions
+            ],
+            (31, 63),
+        )
+    else:
+        print("No prediction was produced.")
+
+    planner_result = next(
+        (
+            item for item in trace["predictions"]
+            if item["role"] == "RecoveryPlanningAgent"
+        ),
+        None,
+    )
+    if planner_result is not None:
+        print("\nRECOVERY PLANNER (C-MAPSS PROTOTYPE)")
+        _print_wrapped_note(
+            "Selected action", str(planner_result.get("selected_action") or "none")
+        )
+        _print_wrapped_note("Decision status", str(planner_result.get("decision_status")))
+        _print_wrapped_note("Reason", str(planner_result.get("rationale", "not provided")))
+        checks = planner_result.get("candidate_checks", [])
+        if checks:
+            print("Candidate selection and planner eligibility:")
+            _print_result_table(
+                ("Action", "Selected", "Eligible", "Rule findings"),
+                [
+                    (
+                        item["action"],
+                        str(item["selected"]),
+                        str(item["planner_eligible"]),
+                        "; ".join(item["violations"]) or "none",
+                    )
+                    for item in checks
+                ],
+                (23, 10, 12, 41),
+            )
+            print(
+                "Eligible means the action passed configured Twin constraints and the "
+                "planner risk budget. It does not mean the action was selected."
+            )
+        print(
+            "Independent SafetyVerifier: not run in this artifact-backed route; "
+            "the RF tree-spread uncertainty is uncalibrated. These prototype checks "
+            "do not establish physical safety."
+        )
+
+    print("\nMODEL / ARTIFACT NOTES")
+    if trace["agent_results"]:
+        for result in trace["agent_results"]:
+            version = result.get("model_version", {})
+            version_text = str(version.get("source", "source not recorded"))
+            if "sha256" in version:
+                version_text += f" (sha256 {version['sha256'][:12]})"
+            if "configuration" in version:
+                version_text += f" [{version['configuration']}]"
+            task_names = {
+                "remaining_useful_life_regression": "RUL model",
+                "digital_twin_state_estimation": "Digital Twin state model",
+                "rule_based_recovery_advisory": "Recovery planner policy",
+                "faulty_binary_classification": "Fault classifier",
+                "torque_margin_regression": "Torque-margin regressor",
+            }
+            _print_wrapped_note(task_names.get(result["task"], result["task"]), version_text)
+            _print_wrapped_note("  Note", str(result["explanation"]))
+    else:
+        print("No model artifact was used for this unsupported request.")
+
+    advisory = trace["action_advisory"]
+    print("\nACTION ADVISORY")
+    print(f"Status: {str(advisory.get('status', 'unknown')).upper()}")
+    if advisory.get("action"):
+        _print_wrapped_note("Action", str(advisory["action"]))
+    if advisory.get("source"):
+        _print_wrapped_note("Source", str(advisory["source"]))
+    if advisory.get("human_review_required"):
+        print("Human review required: yes")
+    if advisory.get("reason"):
+        _print_wrapped_note("Reason", str(advisory["reason"]))
+    policy = advisory.get("policy", {})
+    if policy:
+        policy_summary = str(policy.get("type", "configured policy"))
+        if "risk_budget" in policy:
+            policy_summary += f"; risk budget {float(policy['risk_budget']):.2f}"
+        if "simulation_horizon_cycles" in policy:
+            policy_summary += f"; horizon {policy['simulation_horizon_cycles']} cycles"
+        _print_wrapped_note("Configured policy", policy_summary)
+    for limitation in advisory.get("limitations", []):
+        _print_wrapped_note("Limitation", str(limitation))
+
+    truth = trace["ground_truth"]
+    print("\nGROUND TRUTH (READ AFTER PREDICTION)")
+    truth_rows: list[tuple[str, str]] = []
+    if truth.get("status", "").startswith("available"):
+        if "rul_cycles" in truth:
+            truth_rows.append(("Actual RUL", f"{float(truth['rul_cycles']):.2f} cycles"))
+        if "faulty" in truth:
+            truth_rows.append(("Faulty label", str(truth["faulty"])))
+        if "trq_margin" in truth:
+            truth_rows.append(("Torque-margin label", f"{float(truth['trq_margin']):.3f}"))
+        truth_rows.append(("Source", str(truth.get("source", "not recorded"))))
+        truth_rows.append(("Scope", str(truth.get("comparison_scope", "not recorded"))))
+    else:
+        truth_rows.append(("Availability", str(truth.get("status", "unavailable"))))
+    _print_result_table(("Field", "Value"), truth_rows, (23, 72))
+
     if trace_path is not None:
-        print(f"Trace saved: {trace_path}")
+        saved_path = Path(trace_path)
+        _print_wrapped_note("Trace folder", str(saved_path.parent))
+        print(f"Trace file: {saved_path.name}")
+
+
+def print_comparison_table(
+    traces: list[dict[str, Any]], failures: list[dict[str, str]] | None = None
+) -> None:
+    """Compare example outputs in a table without pooling different tasks."""
+
+    rows: list[tuple[str, str, str, str]] = []
+    for trace in traces:
+        dataset = str(trace["dataset"])
+        metadata = trace["metadata"]
+        if dataset == "cmapss":
+            example = f"{metadata['subset']} U{metadata['unit_id']} C{metadata['cycle']}"
+            rul = next(
+                item for item in trace["predictions"]
+                if item["role"] == "PrognosticsAgent"
+            )
+            output = f"RUL {rul['predicted_rul_cycles']:.2f} cycles"
+            output += f"; tree spread {rul['tree_spread_cycles']:.2f} (uncalibrated)"
+            advisory = trace["action_advisory"].get("action")
+            if advisory:
+                output += f"; advisory {advisory}"
+            truth = trace["ground_truth"]
+            actual = f"RUL {truth['rul_cycles']:.2f} cycles" if truth.get("status", "").startswith("available") else "unavailable"
+        elif dataset == "nasa_turbofan_ds2":
+            example = f"official U{metadata['unit_id']} C{metadata['cycle']}"
+            prediction = trace["predictions"][0]
+            output = f"RUL {prediction['predicted_rul_cycles']:.2f} cycles"
+            output += f"; tree spread {prediction['tree_spread_cycles']:.2f} (uncalibrated)"
+            truth = trace["ground_truth"]
+            actual = f"RUL {truth['rul_cycles']:.2f} cycles" if truth.get("status", "").startswith("available") else "unavailable"
+        else:
+            example = f"sample ID {metadata['id']}"
+            predictions = {item["role"]: item for item in trace["predictions"]}
+            parts: list[str] = []
+            if "FaultyClassificationAgent" in predictions:
+                result = predictions["FaultyClassificationAgent"]
+                parts.append(
+                    f"faulty={result['faulty_prediction']} (p={result['faulty_probability']:.4f})"
+                )
+            if "TorqueMarginRegressionAgent" in predictions:
+                parts.append(
+                    f"trq_margin={predictions['TorqueMarginRegressionAgent']['predicted_trq_margin']:.3f}"
+                )
+            output = "; ".join(parts) or "no prediction"
+            truth = trace["ground_truth"]
+            if truth.get("status", "").startswith("available"):
+                actual = f"faulty={truth['faulty']}; trq_margin={truth['trq_margin']:.3f}"
+            else:
+                actual = "unavailable"
+        rows.append((dataset, example, output, actual))
+
+    for failure in failures or []:
+        rows.append((failure["dataset"], "—", "FAILED", failure["reason"]))
+
+    headers = ("Dataset", "Example", "Prediction(s)", "Truth after prediction")
+    widths = (18, 20, 52, 36)
+    print("\nComparison table (task outputs differ; no cross-task score is computed):")
+    print(" | ".join(header.ljust(width) for header, width in zip(headers, widths)))
+    print("-+-".join("-" * width for width in widths))
+    for row in rows:
+        wrapped = [
+            textwrap.wrap(value, width=width, break_long_words=True) or [""]
+            for value, width in zip(row, widths)
+        ]
+        for line_index in range(max(len(values) for values in wrapped)):
+            print(
+                " | ".join(
+                    (values[line_index] if line_index < len(values) else "").ljust(width)
+                    for values, width in zip(wrapped, widths)
+                )
+            )
