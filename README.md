@@ -1,6 +1,6 @@
-# Digital-Twin-Verified Multi-Agent AI for Aerospace Health Management
+# Aerospace Health Management Digital Twin
 
-This project develops a reproducible research prototype for aerospace fault monitoring, diagnosis, prognostics, recovery planning, and safety verification.
+This research prototype explores aerospace fault monitoring, diagnosis, remaining-useful-life prediction, recovery planning, and rule-based safety checks using data-driven models and coordinated components. It is experimental: recovery-action effects remain assumptions and do not establish physical safety.
 
 ## Current scope
 
